@@ -41,6 +41,12 @@ function parseArgs(argv) {
       .split(',')
       .map((item) => item.trim())
       .filter(Boolean),
+    positionCodexWindow: process.env.SEO_DUNGEON_DESKTOP_PROOF_POSITION_CODEX === '1',
+    codexProcessName: process.env.SEO_DUNGEON_DESKTOP_PROOF_CODEX_PROCESS || 'Codex',
+    codexX: Number(process.env.SEO_DUNGEON_DESKTOP_PROOF_CODEX_X || 0),
+    codexY: Number(process.env.SEO_DUNGEON_DESKTOP_PROOF_CODEX_Y || 0),
+    codexWidth: Number(process.env.SEO_DUNGEON_DESKTOP_PROOF_CODEX_WIDTH || 900),
+    codexHeight: Number(process.env.SEO_DUNGEON_DESKTOP_PROOF_CODEX_HEIGHT || 900),
     allowFallbackProject: process.env.SEO_DUNGEON_DESKTOP_PROOF_ALLOW_FALLBACK_PROJECT === '1',
     allowForegroundMismatch: process.env.SEO_DUNGEON_DESKTOP_PROOF_ALLOW_FOREGROUND_MISMATCH === '1',
   };
@@ -82,6 +88,12 @@ function parseArgs(argv) {
       options.closeBlockerProcesses.push(processName);
       options.blockerProcesses.push(processName);
     }
+    else if (token === '--position-codex-window') options.positionCodexWindow = true;
+    else if (token === '--codex-process') options.codexProcessName = readValue();
+    else if (token === '--codex-x') options.codexX = Number(readValue());
+    else if (token === '--codex-y') options.codexY = Number(readValue());
+    else if (token === '--codex-width') options.codexWidth = Number(readValue());
+    else if (token === '--codex-height') options.codexHeight = Number(readValue());
     else if (token === '--allow-fallback-project') options.allowFallbackProject = true;
     else if (token === '--allow-foreground-mismatch') options.allowForegroundMismatch = true;
     else if (token === '--help' || token === '-h') options.help = true;
@@ -96,12 +108,20 @@ function parseArgs(argv) {
     browserHeight: options.browserHeight,
     keepOpenMs: options.keepOpenMs,
     commandTimeoutMs: options.commandTimeoutMs,
+    codexX: options.codexX,
+    codexY: options.codexY,
+    codexWidth: options.codexWidth,
+    codexHeight: options.codexHeight,
   })) {
     if (!Number.isFinite(value) || value < 0) throw new Error(`--${name.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)} must be a non-negative number.`);
   }
   if (options.fps < 1) throw new Error('--fps must be at least 1.');
   if (options.browserWidth < 400 || options.browserHeight < 400) {
     throw new Error('--browser-width and --browser-height must be at least 400.');
+  }
+  if (!options.codexProcessName.trim()) throw new Error('--codex-process cannot be empty.');
+  if (options.codexWidth < 400 || options.codexHeight < 400) {
+    throw new Error('--codex-width and --codex-height must be at least 400.');
   }
   if (!options.browserCommand.trim()) throw new Error('--browser-command cannot be empty.');
   if (!options.codexCommand.trim()) throw new Error('--codex-command cannot be empty.');
@@ -115,6 +135,7 @@ function usage() {
     '    [--browser-x 960] [--browser-y 0] [--browser-width 960] [--browser-height 1040] [--fake-codex|--real-codex]',
     '    [--browser-command "..."] [--codex-command "..."] [--command-timeout-ms 120000]',
     '    [--minimize-known-blockers] [--hide-known-blockers] [--blocker-process CapCut] [--close-blocker-process Taskmgr]',
+    '    [--position-codex-window] [--codex-process Codex] [--codex-x 0] [--codex-y 0] [--codex-width 900] [--codex-height 900]',
     '    [--allow-fallback-project] [--allow-foreground-mismatch]',
     '',
     'Records a full-desktop RC-008 rehearsal with SEO Dungeon in a headed browser window.',
@@ -299,6 +320,23 @@ function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function normalizeLedgerProofText(value) {
+  return String(value || '')
+    .replace(/:{2,}/g, ':')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function ledgerTextIncludes(expected) {
+  const normalizedExpected = normalizeLedgerProofText(expected);
+  return (text) => normalizeLedgerProofText(text).includes(normalizedExpected);
+}
+
+function ledgerTextIncludesPrefix(expected, prefixLength = 80) {
+  const normalizedExpected = normalizeLedgerProofText(expected).slice(0, prefixLength);
+  return (text) => normalizeLedgerProofText(text).includes(normalizedExpected);
+}
+
 async function ledgerTexts(page) {
   await page.evaluate(() => window.__seoDungeonFlushLogQueue?.()).catch(() => {});
   return page.locator('.log-line .log-text').evaluateAll((nodes) => nodes.map((node) => node.textContent || ''));
@@ -308,7 +346,10 @@ async function waitForLedger(page, matcher, label, timeoutMs = 15000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
     const texts = await ledgerTexts(page);
-    if (texts.some((text) => matcher.test(text))) return texts;
+    const matches = typeof matcher === 'function'
+      ? (text) => matcher(text)
+      : (text) => matcher.test(text);
+    if (texts.some((text) => matches(text))) return texts;
     await page.waitForTimeout(120);
   }
   throw new Error(`Timed out waiting for ledger line: ${label}\n${(await ledgerTexts(page)).join('\n')}`);
@@ -405,12 +446,23 @@ public static extern bool ShowWindowAsync(System.IntPtr hWnd, int nCmdShow);
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern bool SetForegroundWindow(System.IntPtr hWnd);
 '@
-$p = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -like '*${titlePattern}*' } | Sort-Object StartTime -Descending | Select-Object -First 1
+$deadline = (Get-Date).AddSeconds(5)
+$p = $null
+do {
+  $p = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -like '*${titlePattern}*' } | Sort-Object StartTime -Descending | Select-Object -First 1
+  if (-not $p) {
+    $p = Get-Process chrome -ErrorAction SilentlyContinue |
+      Where-Object { $_.MainWindowHandle -ne 0 -and $_.Path -like '*ms-playwright*chrome.exe' } |
+      Sort-Object StartTime -Descending |
+      Select-Object -First 1
+  }
+  if (-not $p) { Start-Sleep -Milliseconds 200 }
+} while (-not $p -and (Get-Date) -lt $deadline)
 if (-not $p) { Write-Error 'No matching browser window found'; exit 2 }
 [SeoDungeon.Win32]::ShowWindowAsync($p.MainWindowHandle, 9) | Out-Null
 Start-Sleep -Milliseconds 200
 [SeoDungeon.Win32]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
-Write-Output $p.MainWindowTitle
+Write-Output "$($p.ProcessName):$($p.Id):$($p.MainWindowTitle)"
 `;
   const result = await runTool('powershell', ['-NoProfile', '-Command', script], 8000);
   logOutput.push(`\n[focus] code=${result.code}\n${result.stdout}${result.stderr}\n`);
@@ -493,6 +545,47 @@ if ($pids.Count -gt 0) {
   return result.stdout.trim().split(/\r?\n/).filter(Boolean);
 }
 
+async function positionCodexWindow(options, logOutput = []) {
+  const safeProcessName = String(options.codexProcessName || '').replace(/'/g, "''");
+  const x = Math.trunc(options.codexX);
+  const y = Math.trunc(options.codexY);
+  const width = Math.trunc(options.codexWidth);
+  const height = Math.trunc(options.codexHeight);
+  const script = `
+Add-Type -Namespace SeoDungeon -Name CodexWindowOps -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool ShowWindowAsync(System.IntPtr hWnd, int nCmdShow);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool MoveWindow(System.IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool SetForegroundWindow(System.IntPtr hWnd);
+'@
+$p = Get-Process -Name '${safeProcessName}' -ErrorAction SilentlyContinue |
+  Where-Object { $_.MainWindowHandle -ne 0 } |
+  Sort-Object StartTime -Descending |
+  Select-Object -First 1
+if (-not $p) { Write-Error "No visible ${safeProcessName} window found"; exit 2 }
+[SeoDungeon.CodexWindowOps]::ShowWindowAsync($p.MainWindowHandle, 9) | Out-Null
+Start-Sleep -Milliseconds 200
+$moved = [SeoDungeon.CodexWindowOps]::MoveWindow($p.MainWindowHandle, ${x}, ${y}, ${width}, ${height}, $true)
+[SeoDungeon.CodexWindowOps]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
+[pscustomobject]@{
+  processName = $p.ProcessName
+  pid = $p.Id
+  title = $p.MainWindowTitle
+  moved = $moved
+  x = ${x}
+  y = ${y}
+  width = ${width}
+  height = ${height}
+} | ConvertTo-Json -Compress
+`;
+  const result = await runTool('powershell', ['-NoProfile', '-Command', script], 8000);
+  logOutput.push(`\n[position-codex-window] code=${result.code}\n${result.stdout}${result.stderr}\n`);
+  if (result.code !== 0) throw new Error(`Could not position Codex window:\n${result.stderr || result.stdout}`);
+  return JSON.parse(result.stdout.trim());
+}
+
 async function closeBlockerProcess(processName, pid, logOutput = []) {
   const safeProcessName = String(processName || '').replace(/'/g, "''");
   const safePid = Number(pid);
@@ -500,13 +593,75 @@ async function closeBlockerProcess(processName, pid, logOutput = []) {
     throw new Error(`Invalid blocker process close request: ${processName}:${pid}`);
   }
   const script = `
+Add-Type -Namespace SeoDungeon -Name CloseWindowOps -MemberDefinition @'
+public delegate bool EnumWindowsProc(System.IntPtr hWnd, System.IntPtr lParam);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, System.IntPtr lParam);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern uint GetWindowThreadProcessId(System.IntPtr hWnd, out uint lpdwProcessId);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool IsWindowVisible(System.IntPtr hWnd);
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern int GetWindowText(System.IntPtr hWnd, System.Text.StringBuilder text, int count);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool PostMessage(System.IntPtr hWnd, uint Msg, System.IntPtr wParam, System.IntPtr lParam);
+'@
 $p = Get-Process -Id ${safePid} -ErrorAction Stop
 if ($p.ProcessName -ne '${safeProcessName}') {
   Write-Error "PID ${safePid} is $($p.ProcessName), not ${safeProcessName}"
   exit 3
 }
-Stop-Process -Id ${safePid} -Force -ErrorAction Stop
-Write-Output "$($p.ProcessName):$($p.Id)"
+$posted = $false
+if ($p.MainWindowHandle -ne 0) {
+  [SeoDungeon.CloseWindowOps]::PostMessage($p.MainWindowHandle, 0x0010, [System.IntPtr]::Zero, [System.IntPtr]::Zero) | Out-Null
+  $posted = $true
+  Write-Output "$($p.ProcessName):$($p.Id):$($p.MainWindowTitle)"
+}
+$script:found = $false
+$callback = [SeoDungeon.CloseWindowOps+EnumWindowsProc]{
+  param([System.IntPtr]$hWnd, [System.IntPtr]$lParam)
+  [uint32]$windowProcessId = 0
+  [SeoDungeon.CloseWindowOps]::GetWindowThreadProcessId($hWnd, [ref]$windowProcessId) | Out-Null
+  if ([int]$windowProcessId -eq ${safePid} -and [SeoDungeon.CloseWindowOps]::IsWindowVisible($hWnd)) {
+    $builder = New-Object System.Text.StringBuilder 1024
+    [SeoDungeon.CloseWindowOps]::GetWindowText($hWnd, $builder, $builder.Capacity) | Out-Null
+    $title = $builder.ToString()
+    if ($title) {
+      $script:found = $true
+      [SeoDungeon.CloseWindowOps]::PostMessage($hWnd, 0x0010, [System.IntPtr]::Zero, [System.IntPtr]::Zero) | Out-Null
+      Write-Output "$($p.ProcessName):$($p.Id):$title"
+    }
+  }
+  return $true
+}
+[SeoDungeon.CloseWindowOps]::EnumWindows($callback, [System.IntPtr]::Zero) | Out-Null
+if (-not $script:found) {
+  if (-not $posted) {
+    Write-Error "No visible titled windows found for $($p.ProcessName):$($p.Id)"
+    exit 4
+  }
+} else {
+  $posted = $true
+}
+if (-not $posted) {
+  exit 4
+}
+Start-Sleep -Milliseconds 300
+$stillOpen = Get-Process -Id ${safePid} -ErrorAction SilentlyContinue
+if ($stillOpen -and $stillOpen.MainWindowTitle) {
+  try {
+    $shell = New-Object -ComObject WScript.Shell
+    $activated = $shell.AppActivate([int]${safePid})
+    if (-not $activated) { $activated = $shell.AppActivate($stillOpen.MainWindowTitle) }
+    if ($activated) {
+      Start-Sleep -Milliseconds 150
+      $shell.SendKeys('%{F4}')
+      Write-Output "altf4:$($stillOpen.ProcessName):$($stillOpen.Id):$($stillOpen.MainWindowTitle)"
+    }
+  } catch {
+    Write-Output "altf4-error:$($stillOpen.ProcessName):$($stillOpen.Id):$($_.Exception.Message)"
+  }
+}
 `;
   const result = await runTool('powershell', ['-NoProfile', '-Command', script], 8000);
   logOutput.push(`\n[close-blocker-process] code=${result.code}\n${result.stdout}${result.stderr}\n`);
@@ -566,10 +721,10 @@ async function ffprobeVideo(videoPath) {
   return JSON.parse(result.stdout);
 }
 
-async function extractVideoFrame(videoPath, framePath) {
+async function extractVideoFrame(videoPath, framePath, seek = '1') {
   const result = await runTool('ffmpeg', [
     '-y',
-    '-ss', '1',
+    '-ss', String(seek),
     '-i', videoPath,
     '-frames:v', '1',
     framePath,
@@ -604,6 +759,7 @@ async function main() {
   const rawVideoPath = path.join(outputDir, 'desktop-proof-rehearsal.mkv');
   const videoPath = path.join(outputDir, 'desktop-proof-rehearsal.mp4');
   const framePath = path.join(outputDir, 'desktop-proof-frame.png');
+  const finalFramePath = path.join(outputDir, 'desktop-proof-final-frame.png');
   const screenshotPath = path.join(outputDir, 'desktop-proof-browser.png');
   const ledgerPath = path.join(outputDir, 'ledger.txt');
   const manifestPath = path.join(outputDir, 'manifest.json');
@@ -612,6 +768,7 @@ async function main() {
   const ffmpegOutputPath = path.join(outputDir, 'ffmpeg-output.txt');
   const watchOutputPath = path.join(outputDir, 'watch-output.jsonl');
   const sendOutputPath = path.join(outputDir, 'send-output.json');
+  const sessionLogPath = path.join(outputDir, 'session-events.jsonl');
   const failureManifestPath = path.join(outputDir, 'failure-manifest.json');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'seo-dungeon-desktop-proof-'));
   const fallbackProject = path.join(tmp, 'project');
@@ -628,6 +785,7 @@ async function main() {
   let bridgeHealth = null;
   let watchedEvent = null;
   let sendJson = null;
+  let codexWindow = null;
   const blockerActions = [];
   let failureError = null;
 
@@ -653,6 +811,7 @@ async function main() {
         SEO_DUNGEON_BRIDGE_PORT: String(bridgePort),
         SEO_DUNGEON_BRIDGE_STRICT_PORT: '1',
         SEO_DUNGEON_ALLOWED_ORIGINS: origin,
+        SEO_DUNGEON_SESSION_LOG: sessionLogPath,
         ...(options.fakeCodex
           ? {
               SEO_DUNGEON_CODEX_CLI: process.execPath,
@@ -707,6 +866,9 @@ async function main() {
     if (await page.locator('#danger-mode-toggle').getAttribute('aria-pressed') !== 'true') {
       await page.locator('#danger-mode-toggle').click();
     }
+    if (options.positionCodexWindow) {
+      codexWindow = await positionCodexWindow(options, ffmpegOutput);
+    }
     await positionBrowserWindow(page, options);
     foregroundBeforeCapture = await assertBrowserForeground(options, ffmpegOutput, blockerActions);
 
@@ -730,7 +892,7 @@ async function main() {
     await page.waitForTimeout(600);
     await page.locator('#log-input').fill(options.browserCommand);
     await page.locator('#log-input').press('Enter');
-    await waitForLedger(page, new RegExp(`> ${escapeRegExp(options.browserCommand)}`, 'i'), 'desktop proof browser-origin command submitted', options.commandTimeoutMs);
+    await waitForLedger(page, ledgerTextIncludes(`> ${options.browserCommand}`), 'desktop proof browser-origin command submitted', options.commandTimeoutMs);
     if (options.fakeCodex) {
       await waitForLedger(page, /DESKTOP_PROOF_BROWSER_ORIGIN_STREAM/i, 'desktop proof browser-origin stream', options.commandTimeoutMs);
     }
@@ -767,7 +929,7 @@ async function main() {
     sendJson = JSON.parse(sendResult.stdout);
     assert.equal(sendJson.ok, true);
     assert.equal(sendJson.waitEvent?.status, 'complete');
-    await waitForLedger(page, new RegExp(`Remote codex-cli: ${escapeRegExp(options.codexCommand)}`, 'i'), 'desktop proof helper command mirrored', options.commandTimeoutMs);
+    await waitForLedger(page, ledgerTextIncludesPrefix(`Remote codex-cli: ${options.codexCommand}`), 'desktop proof helper command mirrored', options.commandTimeoutMs);
     if (options.fakeCodex) {
       await waitForLedger(page, /DESKTOP_PROOF_CODEX_HELPER_STREAM/i, 'desktop proof helper stream', options.commandTimeoutMs);
     }
@@ -812,6 +974,7 @@ async function main() {
           closeBlockerProcesses: options.closeBlockerProcesses,
           blockerActions,
           allowForegroundMismatch: options.allowForegroundMismatch,
+          codexWindow,
           foregroundBeforeCapture,
           browserWindow: {
             x: options.browserX,
@@ -831,6 +994,7 @@ async function main() {
           bridgeOutput: bridgeOutputPath,
           viteOutput: viteOutputPath,
           ffmpegOutput: ffmpegOutputPath,
+          sessionLog: sessionLogPath,
         }, null, 2)}\n`, 'utf8');
       }
     } catch (_) {}
@@ -846,12 +1010,19 @@ async function main() {
   fs.writeFileSync(ffmpegOutputPath, ffmpegOutput.join(''), 'utf8');
   const videoStats = fs.statSync(videoPath);
   assert(videoStats.size > 4096, `desktop proof video is unexpectedly small: ${videoStats.size} bytes`);
-  await extractVideoFrame(videoPath, framePath);
   const probe = await ffprobeVideo(videoPath);
+  await extractVideoFrame(videoPath, framePath, '1');
+  const durationSeconds = Number(probe?.format?.duration || 0);
+  const finalFrameSeek = Number.isFinite(durationSeconds) && durationSeconds > 3
+    ? Math.max(1, durationSeconds - 2).toFixed(3)
+    : '1';
+  await extractVideoFrame(videoPath, finalFramePath, finalFrameSeek);
   const manifest = {
     kind: 'desktop-remote-control-proof-rehearsal',
     createdAt: new Date().toISOString(),
-    note: 'Full-desktop capture rehearsal. For final RC-008 proof, put the real Codex app on the left before running so the recording shows Codex plus the SEO Dungeon browser side by side.',
+    note: options.positionCodexWindow
+      ? 'Full-desktop capture rehearsal with the Codex desktop window positioned on the left before the SEO Dungeon proof browser is foregrounded on the right.'
+      : 'Full-desktop capture rehearsal. For final RC-008 proof, put the real Codex app on the left before running so the recording shows Codex plus the SEO Dungeon browser side by side.',
     repoRoot,
     appUrl,
     bridgeWs,
@@ -876,6 +1047,10 @@ async function main() {
     blockerProcesses: options.blockerProcesses,
     closeBlockerProcesses: options.closeBlockerProcesses,
     blockerActions,
+    allowForegroundMismatch: options.allowForegroundMismatch,
+    strictForegroundRequired: !options.allowForegroundMismatch,
+    positionCodexWindow: options.positionCodexWindow,
+    codexWindow,
     foregroundBeforeCapture,
     browserWindow: {
       x: options.browserX,
@@ -890,10 +1065,13 @@ async function main() {
     rawVideo: rawVideoPath,
     video: videoPath,
     frame: framePath,
+    finalFrame: finalFramePath,
+    finalFrameSeekSeconds: finalFrameSeek,
     screenshot: screenshotPath,
     ledger: ledgerPath,
     watchOutput: watchOutputPath,
     sendOutput: sendOutputPath,
+    sessionLog: sessionLogPath,
     bridgeOutput: bridgeOutputPath,
     viteOutput: viteOutputPath,
     ffmpegOutput: ffmpegOutputPath,
